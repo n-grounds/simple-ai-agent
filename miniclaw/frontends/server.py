@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 from ..agent import AgentResult
 from ..config import Config, ConfigError, resolve_api_key
 from ..llm import LLMError, make_client
+from ..mcp import MCPError
 from ..runtime import build_agent
 
 log = logging.getLogger("miniclaw.server")
@@ -301,6 +302,10 @@ class _Handler(BaseHTTPRequestHandler):
             log.warning("Upstream LLM error: %s", exc)
             status = 504 if exc.kind == "timeout" else 502
             self._send_error_json(status, str(exc), error_type="upstream_error", code="upstream_error")
+            return
+        except MCPError as exc:
+            log.warning("MCP error: %s", exc)
+            self._send_error_json(502, str(exc), error_type="upstream_error", code="mcp_error")
             return
         except Exception:  # noqa: BLE001 - keep the server alive
             log.exception("Unhandled error while running the agent")

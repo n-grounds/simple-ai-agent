@@ -73,6 +73,7 @@ CLI / HTTP / future frontend
 
 - `miniclaw/agent.py` is the model-independent loop. `Agent.run()` needs only an object with `.config.tool_mode` and `.chat(messages, tools=...)`.
 - `miniclaw/llm.py` is the HTTP client. It uses `urllib`, so there are no runtime dependencies.
+- `miniclaw/mcp.py` is a small MCP (Model Context Protocol) client for local stdio tool servers.
 - `miniclaw/protocol.py` holds the prompts, text parser, and tool schema.
 - `miniclaw/executor.py` and `miniclaw/policy.py` handle local execution and safety checks.
 - `miniclaw/runtime.py` builds an agent from config for any frontend.
@@ -106,6 +107,7 @@ Rules enforced by the parser:
 
 - Each `action` block contains one JSON object.
 - Use either a non-empty `commands` list or `done: true` with an optional `answer`. Do not mix them in one reply.
+- To call an MCP tool, use `{"tool": "<name>", "arguments": {...}}`. You may use several tool blocks in one reply, but do not mix tool blocks with command blocks or a done block.
 - A reply without action blocks is a final answer (plain text).
 - If a block is malformed, nothing in that reply runs. MiniClaw sends the errors back and lets the model correct itself, up to `max_steps`.
 - Explanations go outside the block. Text outside a `done` block becomes the answer when `answer` is missing.
@@ -157,9 +159,47 @@ public_model = "miniclaw"
 api_key_env = ""                       # optional bearer token for /v1/*
 ```
 
-Optional tables: `[llm.extra_headers]` for headers such as `HTTP-Referer`, and `[agent.env]` for extra environment variables in commands.
+Optional tables: `[llm.extra_headers]` for headers such as `HTTP-Referer`, `[agent.env]` for extra environment variables in commands, and `[[mcp.servers]]` for local MCP tool servers (see below).
 
 The API key is read from the named environment variable. It never goes into status messages or command environments.
+
+## MCP tools
+
+MiniClaw can use local MCP (Model Context Protocol) tool servers. It starts each selected server with `command` and `args`, speaks JSON-RPC 2.0 over standard input and output, lists the server tools, and gives them to the model. This works with any local stdio server, for example `@vortitron/home-assistant-mcp` and `plex-mcp`.
+
+```toml
+[[mcp.servers]]
+name = "home_assistant"
+command = "npx"
+args = ["-y", "@vortitron/home-assistant-mcp"]
+timeout = 60.0
+keywords = ["home assistant", "hass", "light", "thermostat"]
+allowed_tools = ["ha_get_state", "ha_list_entities", "ha_call_service"]
+[mcp.servers.env]
+HA_URL = "http://homeassistant.local:8123"
+HA_ALLOW_WRITE = "false"
+[mcp.servers.env_secrets]
+HA_TOKEN = "HA_TOKEN"
+
+[[mcp.servers]]
+name = "plex"
+command = "npx"
+args = ["-y", "plex-mcp"]
+keywords = ["plex", "movie", "movies", "show", "shows", "music"]
+[mcp.servers.env]
+PLEX_URL = "http://plex.local:32400"
+PLEX_READ_ONLY = "1"
+[mcp.servers.env_secrets]
+PLEX_TOKEN = "PLEX_TOKEN"
+```
+
+- **Keywords.** A server with `keywords` starts, and its tools go to the model, only when the user request contains one of the keywords. Matching is case-insensitive and whole-word: `plex` matches "my Plex server" but not "complex". A keyword can be a phrase, such as `home assistant`. A server with no keywords is always used. Servers that do not match are not started.
+- **Allowlist.** When `allowed_tools` is not empty, only those tools are given to the model. A name that the server does not have is an error. Tool names are not changed by default. If two servers have a tool with the same name, or a tool is named `run_commands`, the later tool gets the prefix `<server>__<tool>`.
+- **Env and secrets.** `env` holds plain values for the server process. `env_secrets` maps a server environment variable name to the name of an environment variable on your machine, for example `HA_TOKEN = "HA_TOKEN"`. The secret is read at run time and never goes into the config file or the prompt. A missing secret stops the run with an error. The server gets a clean environment: `PATH`, `HOME`, locale and temp variables, plus the configured values. Other parent variables are not passed.
+- **Native and text mode.** In `auto` and `native` modes each MCP tool is sent as a native tool next to `run_commands`. In `text` mode, or after an `auto` fallback, the model calls a tool with `{"tool": "ha_get_state", "arguments": {"entity_id": "light.kitchen"}}`. Results go back to the model as `Tool results:` messages in text mode, and as `role: "tool"` messages for native calls. The model can run several tool calls in one reply. Tool blocks cannot be mixed with command blocks or a done block.
+- **Errors.** If a tool returns an error or fails, the model gets an `Error: ...` result and the run continues. If a server cannot start, fails the handshake, or misses the timeout, the run stops with an error: `miniclaw run` exits with code 1, and the HTTP endpoint returns HTTP 502. `timeout` is the limit in seconds for each request to a server.
+- **Lifetime.** Selected servers start when a task starts and stop when the task ends. Each new task starts them again.
+- **Safety.** `agent.approval` and the command policy apply to shell commands, not to MCP tools. Use the server's own limits (`HA_ALLOW_WRITE = "false"`, `PLEX_READ_ONLY = "1"`) and `allowed_tools` to limit writes. Leave write tools out of `allowed_tools` when the model should only read.
 
 ## CLI
 
@@ -218,7 +258,7 @@ Behavior and limits:
 - Auth: when `[server].api_key_env` names an environment variable, `/v1/*` requires `Authorization: Bearer <key>`. `/health` stays open.
 - If `approval = "allow"` is combined with a non-loopback bind address and no server API key, `serve` refuses to start.
 - Request bodies must be valid JSON of at most 1,000,000 bytes. HTTP/1.1 keep-alive is not used; each response closes the connection.
-- Upstream LLM failures return HTTP 502 (`504` for timeouts) with an OpenAI-style `error` object.
+- Upstream LLM failures return HTTP 502 (`504` for timeouts) with an OpenAI-style `error` object. A selected MCP server that fails returns HTTP 502 with code `mcp_error`.
 
 ## Safety
 
@@ -250,7 +290,7 @@ print(result.text)
 
 ## Current limits
 
-- One agent, one workspace, no built-in long-term memory, MCP client, or multi-agent support.
+- One agent, one workspace, no built-in long-term memory or multi-agent support. MCP support covers local stdio servers only (no HTTP or SSE MCP servers), and servers start again for each task.
 - No retry logic for transient upstream errors (429/5xx); the error is returned to the caller.
 - Text-mode reliability depends on the model following the action protocol. MiniClaw feeds parse errors back, but a weak model can still fail until `max_steps`.
 - Requires a POSIX system (Linux or macOS) because timeouts use process groups.
@@ -272,6 +312,7 @@ miniclaw/
   policy.py         catastrophic-command guardrail
   protocol.py       prompts, text parser, tool schema
   llm.py            OpenAI-compatible HTTP client and tool fallback
+  mcp.py            MCP stdio client, keyword selection, tool allowlist
   runtime.py        build_agent factory
   frontends/
     cli.py          init, run, interactive chat, serve
