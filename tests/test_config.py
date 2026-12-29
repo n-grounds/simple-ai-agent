@@ -102,6 +102,72 @@ api_key_env = "SERVER_KEY"
         self.assertEqual(config.server.port, 9001)
         self.assertEqual(config.server.api_key_env, "SERVER_KEY")
 
+    def test_mcp_servers(self):
+        text = MINIMAL + '''
+[[mcp.servers]]
+name = "home_assistant"
+command = "npx"
+args = ["-y", "@vortitron/home-assistant-mcp"]
+timeout = 90
+allowed_tools = ["ha_get_state", " ha_call_service "]
+keywords = ["home assistant", "hass"]
+[mcp.servers.env]
+HA_URL = "http://homeassistant.local:8123"
+HA_ALLOW_WRITE = "false"
+[mcp.servers.env_secrets]
+HA_TOKEN = "HA_TOKEN"
+
+[[mcp.servers]]
+name = "plex"
+command = "npx"
+args = ["plex-mcp"]
+keywords = ["plex"]
+'''
+        config = load_config(self.write(text))
+        self.assertEqual(len(config.mcp.servers), 2)
+        ha, plex = config.mcp.servers
+        self.assertEqual(ha.name, "home_assistant")
+        self.assertEqual(ha.command, "npx")
+        self.assertEqual(ha.args, ("-y", "@vortitron/home-assistant-mcp"))
+        self.assertEqual(ha.timeout, 90.0)
+        self.assertEqual(ha.allowed_tools, ("ha_get_state", "ha_call_service"))
+        self.assertEqual(ha.keywords, ("home assistant", "hass"))
+        self.assertEqual(ha.env, {"HA_URL": "http://homeassistant.local:8123", "HA_ALLOW_WRITE": "false"})
+        self.assertEqual(ha.env_secrets, {"HA_TOKEN": "HA_TOKEN"})
+        self.assertEqual(plex.args, ("plex-mcp",))
+        self.assertEqual(plex.timeout, 60.0)
+        self.assertEqual(plex.allowed_tools, ())
+        self.assertEqual(plex.env, {})
+        self.assertEqual(plex.env_secrets, {})
+
+    def test_invalid_mcp_config_is_rejected(self):
+        cases = {
+            "bad name": '[[mcp.servers]]\nname = "bad name"\ncommand = "npx"\n',
+            "missing command": '[[mcp.servers]]\nname = "x"\n',
+            "duplicate name": (
+                '[[mcp.servers]]\nname = "x"\ncommand = "npx"\n'
+                '[[mcp.servers]]\nname = "x"\ncommand = "npx"\n'
+            ),
+            "unknown server key": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\nfoo = 1\n',
+            "bad args": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\nargs = "nope"\n',
+            "bad args item": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\nargs = [1]\n',
+            "bad allowed_tools": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\nallowed_tools = [""]\n',
+            "bad keywords": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\nkeywords = "plex"\n',
+            "bad env": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\n[mcp.servers.env]\nX = 1\n',
+            "empty secret env": (
+                '[[mcp.servers]]\nname = "x"\ncommand = "npx"\n'
+                '[mcp.servers.env_secrets]\nHA_TOKEN = "  "\n'
+            ),
+            "bad timeout": '[[mcp.servers]]\nname = "x"\ncommand = "npx"\ntimeout = 0\n',
+            "servers not list": '[mcp]\nservers = "nope"\n',
+            "unknown mcp key": '[mcp]\nother = 1\n',
+        }
+        for name, case in cases.items():
+            with self.subTest(name=name):
+                path = self.write(MINIMAL + "\n" + case, name="mcp-case.toml")
+                with self.assertRaises(ConfigError):
+                    load_config(path)
+
     def test_template_is_valid(self):
         config = load_config(self.write(DEFAULT_CONFIG_TEMPLATE))
         self.assertEqual(config.llm.tool_mode, "auto")

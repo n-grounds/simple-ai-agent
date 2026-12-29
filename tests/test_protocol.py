@@ -1,7 +1,10 @@
 import json
 import unittest
 
+from types import SimpleNamespace
+
 from miniclaw.protocol import (
+    ToolRequest,
     build_system_prompt,
     parse_action_object,
     parse_text_response,
@@ -28,6 +31,15 @@ class ActionObjectTests(unittest.TestCase):
         self.assertTrue(action.done)
         self.assertEqual(action.answer, "All done.")
 
+    def test_tool_call(self):
+        action = parse_action_object({"tool": "echo", "arguments": {"text": "hi"}})
+        self.assertEqual(action.tool, "echo")
+        self.assertEqual(action.arguments, {"text": "hi"})
+        self.assertEqual(action.commands, ())
+        self.assertFalse(action.done)
+        self.assertEqual(parse_action_object({"tool": "echo"}).arguments, {})
+        self.assertEqual(parse_action_object({"tool": " echo ", "arguments": None}).arguments, {})
+
     def test_errors(self):
         cases = [
             [],
@@ -41,6 +53,13 @@ class ActionObjectTests(unittest.TestCase):
             {"done": True, "answer": 5},
             {"done": False},
             {"commands": ["pwd\u0000"]},
+            {"tool": ""},
+            {"tool": 5},
+            {"tool": "echo", "arguments": []},
+            {"tool": "echo", "commands": ["pwd"]},
+            {"tool": "echo", "done": True},
+            {"tool": "echo", "answer": "x"},
+            {"tool": None},
         ]
         for obj in cases:
             with self.subTest(obj=obj):
@@ -128,6 +147,37 @@ class TextProtocolTests(unittest.TestCase):
         self.assertEqual(parsed.kind, "invalid")
         self.assertEqual(parsed.commands, ())
 
+    def test_tool_block(self):
+        parsed = parse_text_response(block({"tool": "echo", "arguments": {"text": "hi"}}))
+        self.assertEqual(parsed.kind, "tool")
+        self.assertEqual(parsed.tool_calls, (ToolRequest("echo", {"text": "hi"}),))
+        self.assertEqual(parsed.commands, ())
+
+    def test_multiple_tool_blocks_are_merged(self):
+        text = block({"tool": "a"}) + "\nthen\n" + block({"tool": "b", "arguments": {"x": 1}})
+        parsed = parse_text_response(text)
+        self.assertEqual(parsed.kind, "tool")
+        self.assertEqual(parsed.tool_calls, (ToolRequest("a", {}), ToolRequest("b", {"x": 1})))
+
+    def test_untagged_json_tool_block_is_accepted(self):
+        parsed = parse_text_response(block({"tool": "echo"}, tag="json"))
+        self.assertEqual(parsed.kind, "tool")
+        self.assertEqual(parsed.tool_calls, (ToolRequest("echo", {}),))
+
+    def test_mixing_command_and_tool_blocks_is_invalid(self):
+        text = block({"commands": ["pwd"]}) + "\n" + block({"tool": "echo"})
+        parsed = parse_text_response(text)
+        self.assertEqual(parsed.kind, "invalid")
+        self.assertEqual(parsed.commands, ())
+        self.assertEqual(parsed.tool_calls, ())
+        self.assertIn("do not mix command blocks with tool blocks", parsed.errors[0])
+
+    def test_mixing_tool_and_done_blocks_is_invalid(self):
+        text = block({"tool": "echo"}) + "\n" + block({"done": True, "answer": "x"})
+        parsed = parse_text_response(text)
+        self.assertEqual(parsed.kind, "invalid")
+        self.assertEqual(parsed.tool_calls, ())
+
     def test_action_tag_variants(self):
         for tag in ("action", "ACTION", "action json", "action:json", "actions"):
             with self.subTest(tag=tag):
@@ -150,6 +200,30 @@ class PromptTests(unittest.TestCase):
         instructions = protocol_instructions("native")
         self.assertIn("Use the `run_commands` tool", instructions)
         self.assertNotIn("```action", instructions)
+
+    def test_mcp_tools_in_text_prompt(self):
+        tool = SimpleNamespace(exposed_name="echo", description="Echo the arguments.", server="fake")
+        instructions = protocol_instructions("text", [tool])
+        self.assertIn("`echo` (server fake): Echo the arguments.", instructions)
+        self.assertIn('{"tool": "tool_name", "arguments": {"argument": "value"}}', instructions)
+
+    def test_mcp_tools_in_native_prompt(self):
+        tool = SimpleNamespace(exposed_name="echo", description="Echo the arguments.", server="fake")
+        instructions = protocol_instructions("native", [tool])
+        self.assertIn("MCP tools (tool)", instructions)
+        self.assertIn("`echo` (server fake)", instructions)
+        self.assertNotIn("```action", instructions)
+
+    def test_mcp_tools_in_auto_prompt(self):
+        tool = SimpleNamespace(exposed_name="echo", description="Echo the arguments.", server="fake")
+        instructions = protocol_instructions("auto", [tool])
+        self.assertIn("MCP tools (tool)", instructions)
+        self.assertIn('{"tool": "tool_name"', instructions)
+
+    def test_no_mcp_tools_means_no_mcp_section(self):
+        for mode in ("auto", "text", "native"):
+            with self.subTest(mode=mode):
+                self.assertNotIn("MCP", protocol_instructions(mode))
 
     def test_system_prompt_contains_workspace_and_extra(self):
         prompt = build_system_prompt("native", "/tmp/work", "Answer in French.")
