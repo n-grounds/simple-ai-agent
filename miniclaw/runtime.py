@@ -9,6 +9,7 @@ from .agent import Agent
 from .config import Config
 from .executor import Approver, CommandExecutor
 from .llm import LLMClient, make_client
+from .mcp import open_session
 
 
 def build_agent(
@@ -40,4 +41,22 @@ def build_agent(
         for part in (settings.extra_instructions, extra_instructions)
         if part and part.strip()
     )
-    return Agent(llm=client, executor=executor, settings=settings, extra_instructions=extra)
+    mcp_factory = None
+    if config.mcp.servers:
+        servers = config.mcp.servers
+
+        def mcp_factory(task: str):
+            return open_session(
+                servers,
+                task,
+                workspace=settings.workspace,
+                output_limit=settings.max_output_chars,
+            )
+
+    return Agent(
+        llm=client,
+        executor=executor,
+        settings=settings,
+        extra_instructions=extra,
+        mcp_factory=mcp_factory,
+    )

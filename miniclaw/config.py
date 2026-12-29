@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 TOOL_MODES = ("auto", "text", "native")
 APPROVAL_MODES = ("ask", "allow", "deny")
+_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 class ConfigError(ValueError):
@@ -42,6 +44,23 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class MCPServerConfig:
+    name: str
+    command: str
+    args: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+    env_secrets: dict[str, str] = field(default_factory=dict)
+    allowed_tools: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
+    timeout: float = 60.0
+
+
+@dataclass(frozen=True)
+class MCPConfig:
+    servers: tuple[MCPServerConfig, ...] = ()
+
+
+@dataclass(frozen=True)
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8000
@@ -54,6 +73,7 @@ class Config:
     llm: LLMConfig
     agent: AgentConfig = field(default_factory=AgentConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
+    mcp: MCPConfig = field(default_factory=MCPConfig)
     source_path: Path | None = None
 
 
@@ -126,6 +146,66 @@ def _string_map(table: dict[str, Any], key: str, where: str) -> dict[str, str]:
     return result
 
 
+def _string_list(table: dict[str, Any], key: str, where: str) -> tuple[str, ...]:
+    value = table.get(key, [])
+    if not isinstance(value, list):
+        raise ConfigError(f"'{where}.{key}' must be a list of strings.")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"'{where}.{key}' must contain only non-empty strings.")
+        result.append(item.strip())
+    return tuple(result)
+
+
+def _mcp_servers(data: dict[str, Any]) -> MCPConfig:
+    mcp_raw = _table(data, "mcp", {"servers"}, required=False)
+    raw_servers = mcp_raw.get("servers", [])
+    if not isinstance(raw_servers, list):
+        raise ConfigError("'mcp.servers' must be an array of tables ([[mcp.servers]]).")
+    servers: list[MCPServerConfig] = []
+    names: set[str] = set()
+    for index, raw in enumerate(raw_servers):
+        where = f"mcp.servers[{index}]"
+        if not isinstance(raw, dict):
+            raise ConfigError(f"'{where}' must be a table.")
+        _check_keys(raw, {
+            "name", "command", "args", "env", "env_secrets", "allowed_tools",
+            "keywords", "timeout",
+        }, where)
+        name = _string(raw, "name", where)
+        if not _MCP_NAME_RE.fullmatch(name):
+            raise ConfigError(
+                f"'{where}.name' must use only letters, digits, '_' and '-', and start with a letter or digit."
+            )
+        if name in names:
+            raise ConfigError(f"Duplicate MCP server name '{name}'.")
+        names.add(name)
+        command = _string(raw, "command", where)
+        args = _string_list(raw, "args", where)
+        env = _string_map(raw, "env", where)
+        env_secrets = _string_map(raw, "env_secrets", where)
+        for child_name, host_name in env_secrets.items():
+            if not host_name.strip():
+                raise ConfigError(
+                    f"'{where}.env_secrets.{child_name}' must name an environment variable."
+                )
+        allowed_tools = _string_list(raw, "allowed_tools", where)
+        keywords = _string_list(raw, "keywords", where)
+        timeout = float(_number(raw, "timeout", where, 60.0, minimum=0.1, maximum=3600.0))
+        servers.append(MCPServerConfig(
+            name=name,
+            command=command,
+            args=args,
+            env=env,
+            env_secrets={child: host.strip() for child, host in env_secrets.items()},
+            allowed_tools=allowed_tools,
+            keywords=keywords,
+            timeout=timeout,
+        ))
+    return MCPConfig(servers=tuple(servers))
+
+
 def load_config(path: str | os.PathLike[str]) -> Config:
     """Load and validate a TOML configuration file."""
     config_path = Path(path).expanduser()
@@ -141,7 +221,7 @@ def load_config(path: str | os.PathLike[str]) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"Invalid TOML in {config_path}: {exc}") from None
 
-    _check_keys(data, {"llm", "agent", "server"}, "config")
+    _check_keys(data, {"llm", "agent", "server", "mcp"}, "config")
     base = config_path.parent
 
     llm_raw = _table(data, "llm", {
@@ -188,6 +268,8 @@ def load_config(path: str | os.PathLike[str]) -> Config:
     public_model = _string(server_raw, "public_model", "server", default="miniclaw")
     server_key_env = _string(server_raw, "api_key_env", "server", default="", allow_empty=True)
 
+    mcp = _mcp_servers(data)
+
     return Config(
         llm=LLMConfig(
             base_url=base_url,
@@ -215,6 +297,7 @@ def load_config(path: str | os.PathLike[str]) -> Config:
             public_model=public_model,
             api_key_env=server_key_env,
         ),
+        mcp=mcp,
         source_path=config_path,
     )
 
@@ -266,4 +349,32 @@ api_key_env = ""
 # Optional extra environment variables for commands, for example:
 # [agent.env]
 # GIT_AUTHOR_NAME = "MiniClaw"
+
+# Optional local MCP (Model Context Protocol) tool servers. Each entry starts a
+# stdio server process. Tools are offered to the model only when the user
+# request contains one of the server's keywords (any keyword if the list is
+# empty). Secrets come from environment variables named in env_secrets.
+# [[mcp.servers]]
+# name = "home_assistant"
+# command = "npx"
+# args = ["-y", "@vortitron/home-assistant-mcp"]
+# timeout = 60.0
+# keywords = ["home assistant", "hass", "light", "thermostat"]
+# allowed_tools = ["ha_get_state", "ha_list_entities", "ha_call_service"]
+# [mcp.servers.env]
+# HA_URL = "http://homeassistant.local:8123"
+# HA_ALLOW_WRITE = "false"
+# [mcp.servers.env_secrets]
+# HA_TOKEN = "HA_TOKEN"
+#
+# [[mcp.servers]]
+# name = "plex"
+# command = "npx"
+# args = ["-y", "plex-mcp"]
+# keywords = ["plex", "movie", "movies", "show", "shows", "music"]
+# [mcp.servers.env]
+# PLEX_URL = "http://plex.local:32400"
+# PLEX_READ_ONLY = "1"
+# [mcp.servers.env_secrets]
+# PLEX_TOKEN = "PLEX_TOKEN"
 '''
