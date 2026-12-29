@@ -17,6 +17,7 @@ from ..config import (
     load_config,
 )
 from ..llm import LLMError
+from ..mcp import MCPError
 from ..runtime import build_agent
 from .server import create_server
 
@@ -69,7 +70,7 @@ def _run_task(config: Config, prompt: str, *, yes: bool, interactive: bool) -> i
     agent = build_agent(config, approver=approver, approval=approval)
     try:
         result = agent.run(prompt)
-    except LLMError as exc:
+    except (LLMError, MCPError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -124,7 +125,7 @@ def _handle_chat(config: Config, args: argparse.Namespace) -> int:
         agent = build_agent(config, approver=approver, approval="allow" if yes else None)
         try:
             result = agent.run(prompt, history=history)
-        except LLMError as exc:
+        except (LLMError, MCPError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             continue
         except KeyboardInterrupt:
