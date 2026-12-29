@@ -1,0 +1,26 @@
+# Demo config for examples/mock_llm.py.
+# Start the mock model first:  python3 examples/mock_llm.py --no-tools
+# Then run a task:             miniclaw --config examples/config.toml run --yes "Create hello.txt"
+
+[llm]
+base_url = "http://127.0.0.1:9099/v1"
+model = "scripted-demo"
+api_key_env = ""
+tool_mode = "auto"       # try native tool calls, fall back to text when rejected
+temperature = 0.2
+max_tokens = 1024
+timeout = 30.0
+
+[agent]
+workspace = "./mock-workspace"
+approval = "ask"         # use --yes for one-shot runs, or serve --allow-commands
+max_steps = 8
+command_timeout = 10.0
+max_output_chars = 4000
+max_commands_per_turn = 4
+
+[server]
+host = "127.0.0.1"
+port = 8010
+public_model = "miniclaw-demo"
+api_key_env = ""

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miniclaw"
+version = "0.1.0"
+description = "A small, dependency-free AI agent framework that runs shell commands from LLM text or tool calls."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+miniclaw = "miniclaw.frontends.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["miniclaw*"]
